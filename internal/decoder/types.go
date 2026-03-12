@@ -1,31 +1,34 @@
-// Package decoder 提供图片尺寸和通道数解析功能
+// Package decoder 提供文件信息解析功能
 package decoder
 
 import "time"
 
-// ImageInfo 图片信息结构
-type ImageInfo struct {
-	Path     string `json:"path" csv:"path"`         // 文件路径
-	Width    int    `json:"width" csv:"width"`       // 图片宽度
-	Height   int    `json:"height" csv:"height"`     // 图片高度
-	Channels int    `json:"channels" csv:"channels"` // 通道数量 (1=灰度，3=RGB，4=RGBA)
-	Format   string `json:"format" csv:"format"`     // 图片格式 (PNG/JPEG)
-	MD5      string `json:"md5,omitempty" csv:"md5"` // 文件 MD5 值（可选）
+// ChangeType 文件变更类型
+type ChangeType string
+
+const (
+	ChangeTypeAdded    ChangeType = "+" // 新增文件
+	ChangeTypeRemoved  ChangeType = "-" // 删除文件
+	ChangeTypeModified ChangeType = "*" // 修改文件
+)
+
+// FileInfo 文件信息结构
+type FileInfo struct {
+	Path       string   `json:"path"` // 文件路径
+	Size       int64    `json:"size"` // 文件大小
+	MD5        string   `json:"md5"`  // 文件 MD5 值
+	ChangeType ChangeType `json:"change_type"` // 变更类型
 }
 
 // CacheEntry 缓存条目结构
 type CacheEntry struct {
-	Size     int64     // 文件大小
-	Mtime    time.Time // 修改时间
-	Width    int       // 图片宽度
-	Height   int       // 图片高度
-	Channels int       // 通道数量
-	Format   string    // 图片格式
-	MD5      string    // 文件 MD5 值
+	Size  int64     // 文件大小
+	Mtime time.Time // 修改时间
+	MD5   string    // 文件 MD5 值
 }
 
-// DecodeResult 解码结果
-type DecodeResult struct {
-	Info *ImageInfo
+// FileResult 文件处理结果
+type FileResult struct {
+	Info *FileInfo
 	Err  error
 }

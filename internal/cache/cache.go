@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"goimg/internal/decoder"
+	"gosame/internal/decoder"
 )
 
 // normalizePath 将路径转换为使用正斜杠（/）风格
@@ -19,7 +19,7 @@ func normalizePath(path string) string {
 	return strings.ReplaceAll(path, "\\", "/")
 }
 
-const defaultCacheFileName = ".goimg_cache.bin"
+const defaultCacheFileName = ".cache.sgc"
 
 // Manager 缓存管理器
 type Manager struct {
@@ -27,8 +27,8 @@ type Manager struct {
 	cache       map[string]*decoder.CacheEntry
 	dirPath     string
 	cachePath   string
-	hasDirty    bool   // 标记缓存是否有变更
-	loadedCount int    // 加载时的缓存条目数量
+	hasDirty    bool // 标记缓存是否有变更
+	loadedCount int  // 加载时的缓存条目数量
 }
 
 // NewManager 创建缓存管理器，cacheFilePath 为自定义缓存文件路径，为空时使用当前工作目录下的默认路径
@@ -135,7 +135,10 @@ func (m *Manager) Save() error {
 	return writer.Flush()
 }
 
-// Get 获取缓存条目，如果不存在或已过期则返回 nil
+// Get 获取缓存条目，使用三级比较策略（Size→Mtime→MD5）
+// 如果文件不存在于缓存中，返回 nil
+// 如果 Size 或 Mtime 不匹配，返回 nil（需要重新计算 MD5）
+// 如果 Size 和 Mtime 都匹配，返回缓存条目（不需要计算 MD5）
 func (m *Manager) Get(relPath string, size int64, mtime time.Time) *decoder.CacheEntry {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -145,11 +148,17 @@ func (m *Manager) Get(relPath string, size int64, mtime time.Time) *decoder.Cach
 		return nil
 	}
 
-	// 验证文件大小和修改时间是否匹配
-	if entry.Size != size || !entry.Mtime.Equal(mtime.Truncate(time.Second)) {
+	// 第一级比较：文件大小
+	if entry.Size != size {
 		return nil
 	}
 
+	// 第二级比较：修改时间
+	if !entry.Mtime.Equal(mtime.Truncate(time.Second)) {
+		return nil
+	}
+
+	// Size 和 Mtime 都匹配，返回缓存条目（不需要重新计算 MD5）
 	return entry
 }
 
@@ -162,10 +171,7 @@ func (m *Manager) Set(relPath string, entry *decoder.CacheEntry) {
 	if existing, ok := m.cache[relPath]; ok {
 		if existing.Size == entry.Size &&
 			existing.Mtime.Equal(entry.Mtime) &&
-			existing.Width == entry.Width &&
-			existing.Height == entry.Height &&
-			existing.Channels == entry.Channels &&
-			existing.Format == entry.Format {
+			existing.MD5 == entry.MD5 {
 			// 条目相同，不标记为 dirty
 			return
 		}
@@ -175,24 +181,50 @@ func (m *Manager) Set(relPath string, entry *decoder.CacheEntry) {
 	m.hasDirty = true // 标记缓存已变更
 }
 
+// ForceSet 强制设置缓存条目，总是标记为 dirty
+// 用于更新缓存条目的元数据（如 Size/Mtime）而不改变内容哈希的情况
+func (m *Manager) ForceSet(relPath string, entry *decoder.CacheEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.cache[relPath] = entry
+	m.hasDirty = true // 总是标记缓存已变更
+}
+
+// Has 检查缓存中是否存在某个条目
+func (m *Manager) Has(relPath string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.cache[relPath]
+	return ok
+}
+
+// GetEntry 获取缓存条目，不进行任何比较
+// 如果文件不存在于缓存中，返回 nil
+func (m *Manager) GetEntry(relPath string) *decoder.CacheEntry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	entry, ok := m.cache[relPath]
+	if !ok {
+		return nil
+	}
+	return entry
+}
+
+// Delete 删除缓存条目
+func (m *Manager) Delete(relPath string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, ok := m.cache[relPath]; ok {
+		delete(m.cache, relPath)
+		m.hasDirty = true
+	}
+}
+
 // GetCachePath 获取缓存文件路径
 func (m *Manager) GetCachePath() string {
 	return m.cachePath
-}
-
-// ListAll 返回所有缓存条目
-func (m *Manager) ListAll() []*decoder.CacheEntry {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	entries := make([]*decoder.CacheEntry, 0, len(m.cache))
-	for path, entry := range m.cache {
-		// 创建一个新的条目，包含路径信息
-		entryCopy := *entry
-		entries = append(entries, &entryCopy)
-		_ = path // 路径信息在 entry 中不包含，这里仅用于遍历
-	}
-	return entries
 }
 
 // ListAllWithPaths 返回所有缓存条目及其路径

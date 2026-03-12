@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"goimg/internal/cache"
-	"goimg/internal/decoder"
+	"gosame/internal/cache"
+	"gosame/internal/decoder"
 )
 
 // normalizePath 将路径转换为使用正斜杠（/）风格
@@ -24,29 +24,26 @@ func normalizePath(path string) string {
 // Pool Worker Pool
 type Pool struct {
 	workerCount int
-	decoder     *decoder.Factory
 	cacheMgr    *cache.Manager
 	dirPath     string
-	useMD5      bool
 }
 
 // NewPool 创建 Worker Pool
-func NewPool(workerCount int, dirPath string, cacheMgr *cache.Manager, useMD5 bool) *Pool {
+func NewPool(workerCount int, dirPath string, cacheMgr *cache.Manager) *Pool {
 	if workerCount <= 0 {
 		workerCount = runtime.NumCPU() * 2
 	}
 	return &Pool{
 		workerCount: workerCount,
-		decoder:     &decoder.Factory{},
 		cacheMgr:    cacheMgr,
 		dirPath:     dirPath,
-		useMD5:      useMD5,
 	}
 }
 
-// Process 处理文件列表，返回图片信息通道
-func (p *Pool) Process(files []string) <-chan *decoder.DecodeResult {
-	results := make(chan *decoder.DecodeResult, len(files))
+// Process 处理文件列表，返回变化的文件信息通道
+// 如果文件与缓存一致，则不返回任何信息
+func (p *Pool) Process(files []string) <-chan *decoder.FileResult {
+	results := make(chan *decoder.FileResult, len(files))
 
 	var wg sync.WaitGroup
 	taskChan := make(chan string, p.workerCount)
@@ -77,11 +74,13 @@ func (p *Pool) Process(files []string) <-chan *decoder.DecodeResult {
 }
 
 // processFile 处理单个文件
-func (p *Pool) processFile(path string) *decoder.DecodeResult {
+// 如果文件与缓存一致，返回 nil
+// 如果文件与缓存不一致或不在缓存中，返回文件信息
+func (p *Pool) processFile(path string) *decoder.FileResult {
 	// 获取文件信息
 	info, err := os.Stat(path)
 	if err != nil {
-		return &decoder.DecodeResult{Err: err}
+		return &decoder.FileResult{Err: err}
 	}
 
 	// 计算相对路径，并转换为正斜杠风格
@@ -91,57 +90,65 @@ func (p *Pool) processFile(path string) *decoder.DecodeResult {
 	}
 	relPath = normalizePath(relPath)
 
-	// 检查缓存
-	cacheEntry := p.cacheMgr.Get(relPath, info.Size(), info.ModTime())
-	if cacheEntry != nil {
-		result := &decoder.DecodeResult{
-			Info: &decoder.ImageInfo{
-				Path:     relPath,
-				Width:    cacheEntry.Width,
-				Height:   cacheEntry.Height,
-				Channels: cacheEntry.Channels,
-				Format:   cacheEntry.Format,
-			},
-		}
-		// 如果需要 MD5 且缓存中有 MD5 值
-		if p.useMD5 && cacheEntry.MD5 != "" {
-			result.Info.MD5 = cacheEntry.MD5
-		}
-		return result
+	// 检查缓存是否存在
+	cacheExists := p.cacheMgr.Has(relPath)
+
+	// 获取缓存条目（用于后续 MD5 比较）
+	cacheEntry := p.cacheMgr.GetEntry(relPath)
+
+	// 三级比较策略：Size→Mtime→MD5
+	// Get 方法已经实现了 Size 和 Mtime 的比较
+	cacheHit := p.cacheMgr.Get(relPath, info.Size(), info.ModTime())
+	if cacheHit != nil {
+		// Size 和 Mtime 都匹配，缓存命中，文件未变化
+		return nil
 	}
 
-	// 解码图片
-	imgInfo, err := p.decoder.Decode(path)
+	// 缓存未命中或 Size/Mtime 不匹配，需要计算 MD5
+	md5Str, err := calculateMD5(path)
 	if err != nil {
-		return &decoder.DecodeResult{Err: err}
+		return &decoder.FileResult{Err: err}
 	}
 
-	// 使用相对路径
-	imgInfo.Path = relPath
-
-	// 计算 MD5
-	var md5Str string
-	if p.useMD5 {
-		md5Str, err = calculateMD5(path)
-		if err != nil {
-			return &decoder.DecodeResult{Err: err}
+	// 检查 MD5 是否与缓存一致（如果缓存中有 MD5）
+	if cacheEntry != nil && cacheEntry.MD5 != "" && cacheEntry.MD5 == md5Str {
+		// MD5 一致，说明文件内容未变化，只是 Size 或 Mtime 有变化
+		// 视为文件未变化，但需要更新缓存中的 Size 和 Mtime
+		// 使用 ForceSet 确保缓存被更新并标记为 dirty
+		cacheEntryData := &decoder.CacheEntry{
+			Size:  info.Size(),
+			Mtime: info.ModTime().Truncate(time.Second),
+			MD5:   md5Str,
 		}
-		imgInfo.MD5 = md5Str
+		p.cacheMgr.ForceSet(relPath, cacheEntryData)
+		return nil
+	}
+
+	// 确定变更类型
+	changeType := decoder.ChangeTypeModified
+	if !cacheExists {
+		changeType = decoder.ChangeTypeAdded
+	}
+
+	// 文件确实发生了变化，或不在缓存中
+	result := &decoder.FileResult{
+		Info: &decoder.FileInfo{
+			Path:       relPath,
+			Size:       info.Size(),
+			MD5:        md5Str,
+			ChangeType: changeType,
+		},
 	}
 
 	// 更新缓存
 	cacheEntryData := &decoder.CacheEntry{
-		Size:     info.Size(),
-		Mtime:    info.ModTime().Truncate(time.Second),
-		Width:    imgInfo.Width,
-		Height:   imgInfo.Height,
-		Channels: imgInfo.Channels,
-		Format:   imgInfo.Format,
-		MD5:      md5Str,
+		Size:  info.Size(),
+		Mtime: info.ModTime().Truncate(time.Second),
+		MD5:   md5Str,
 	}
 	p.cacheMgr.Set(relPath, cacheEntryData)
 
-	return &decoder.DecodeResult{Info: imgInfo}
+	return result
 }
 
 // calculateMD5 计算文件的 MD5 值（十六进制字符串）
